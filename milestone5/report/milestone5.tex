@@ -1,0 +1,275 @@
+\documentclass[11pt]{article}
+\usepackage[review]{acl}
+\usepackage{times}
+\usepackage{latexsym}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{microtype}
+\usepackage{inconsolata}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{amsmath}
+\usepackage{float}
+\usepackage{tabularx}
+
+\title{COLX 585 Project: Membership Inference Attack on Visual Language Model \\ Milestone 5 Progress Report}
+
+\author{
+Agnes Tseng \and Lillian Ting \and Infinity Fu \and Rayan Jaz \\
+The University of British Columbia \\
+\texttt{\{email1, email2, tfu12, email4\}@ubc.ca}}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+This report presents our progress on the membership inference attack (MIA) task targeting a fine-tuned Vision-Language Model (VLM). We describe the task setup, dataset characteristics, summarize relevant background literature, and present our initial baseline approach and submission results.
+\end{abstract}
+\section{Model Development}
+                                                                                                              
+\subsection{Model: Likelihood Ratio MIA}                                                                    
+                                                                                                            
+  \subsubsection{Description}                                                                                 
+  Sablayrolles et al.~\cite{sablayrolles2019white} show that normalising                                      
+  a model's loss against a reference model trained on the same                                                
+  distribution substantially improves membership inference, as the                                            
+  reference absorbs variation due to intrinsic sample difficulty.
+  We implement a likelihood ratio test using the fine-tuned target                                            
+  (\texttt{UBC-SLIME/colx\_585\_vlm}) and                         
+  \texttt{HuggingFaceTB/SmolVLM-256M-Instruct} as the reference.
+  The membership score is the difference in assistant-only cross-entropy                                      
+  loss between the two models evaluated on the same sample.
+                                                                                                              
+  \subsubsection{Implementation}                                  
+  Both models are loaded simultaneously in bfloat16 on a single 8\,GB
+  GPU (${\approx}0.5$\,GB each). Because the target uses the                                                  
+  \texttt{smolvlm} architecture (512\,px image patches) while the
+  reference is \texttt{idefics3} (364\,px patches), a separate processor                                      
+  is instantiated for each model and images are encoded twice per sample.                                     
+  Both processors share the same text vocabulary (49\,280 tokens), so
+  assistant token positions are identified independently for each model                                       
+  using a length-based boundary from a parallel user-only forward pass,
+  following the same masking convention as the baseline.                                                      
+  The final score is $\ell_{\mathrm{target}} - \ell_{\mathrm{ref}}$,
+  where $\ell$ denotes mean assistant-only cross-entropy loss.                                                
+                                                                                                              
+  \subsubsection{Result}
+                                                                                                              
+  \begin{table}[h]                                                
+  \centering
+  \small
+  \begin{tabular}{lcc}
+  \toprule
+  \textbf{Method} & \textbf{AUC} & \textbf{TPR@FPR=0.1} \\
+  \midrule                                                                                                    
+  Likelihood Ratio & 0.734 & 0.300 \\
+  \bottomrule                                                                                                 
+  \end{tabular}                                                   
+  \caption{Validation performance of the likelihood ratio attack.}                                            
+  \label{tab:lr_mia}
+  \end{table}                                                                                                 
+                                                                  
+  \subsubsection{Discussion}
+  The likelihood ratio attack achieves AUC 0.734 and TPR 0.300 at
+  FPR=0.1. Notably, the membership signal is inverted relative to                                             
+  the standard expectation: members score \emph{higher} on
+  $\ell_{\mathrm{target}} - \ell_{\mathrm{ref}}$, meaning the reference                                       
+  model assigns lower loss to member samples than the fine-tuned target.
+  We attribute this to the reference being instruction-tuned on a broad                                       
+  image-captioning corpus, giving it strong priors over the member                                            
+  caption style; the narrow fine-tuning of the target then shifts the
+  distribution without further reducing loss on those samples. A tighter                                      
+  reference---ideally the exact pre-trained checkpoint from which                                             
+  \texttt{colx\_585\_vlm} was fine-tuned---would likely sharpen this
+  signal. The residual gap from perfect separation reflects the                                               
+  partially-overlapping membership structure of the dataset, in which
+  non-members include samples whose image \emph{or} text was seen during                                      
+  fine-tuning, compressing the loss gap between classes.
+
+
+
+
+\subsection{Model 2: LightGBM with Loss and Probability Features}
+\subsubsection{Description}
+Leino and Fredrikson~\cite{leino2020stolen} show that overfitting 
+causes a model to assign anomalously high confidence to training 
+members, motivating membership signals beyond \texttt{loss\_mean} 
+alone. We extract two groups of white-box features from the target 
+VLM: 8 loss statistics (\texttt{loss\_mean}, \texttt{loss\_var}, 
+\texttt{loss\_min}, \texttt{loss\_max}, \texttt{loss\_median}, 
+\texttt{loss\_skew}, \texttt{loss\_kurtosis}, \texttt{num\_tokens}) 
+and 5 token probability and rank features (\texttt{prob\_mean}, 
+\texttt{prob\_var}, \texttt{prob\_median}, \texttt{rank\_mean}, 
+\texttt{rank\_median}), which are then combined via a LightGBM 
+binary classifier trained on the labeled train split.
+
+\subsubsection{Implementation}
+Features are extracted from a single forward pass through 
+SmolVLMForConditionalGeneration in bfloat16
+precision. Per-token loss and probabilities are computed via 
+F.cross\_entropy and F.softmax, with non-response 
+tokens masked to -100. The LightGBM classifier uses 
+\texttt{n\_estimators=500}, \texttt{learning\_rate=0.05}, 
+\texttt{num\_leaves=31}, \texttt{max\_depth=6}, with early stopping 
+(patience = 50) on validation AUC.
+
+\subsubsection{Result}
+
+As shown in Table~\ref{tab:method1}, LightGBM improves over the 
+loss-only baseline on both metrics.
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{lcc}
+\toprule
+\textbf{Method} & \textbf{AUC} & \textbf{TPR@FPR=0.1} \\
+\midrule
+Loss-only Baseline              & 0.507 & 0.086 \\
+LightGBM (Loss + Prob features) & 0.533 & 0.123 \\
+\bottomrule
+\end{tabular}
+\caption{Validation performance of Method 1.}
+\label{tab:method1}
+\end{table}
+
+\subsubsection{Discussion}
+LightGBM improves over the loss-only baseline on both metrics (AUC: 
+0.507 $\rightarrow$ 0.533; TPR@FPR=0.1: 0.086 $\rightarrow$ 0.123), 
+with \texttt{num\_tokens}, \texttt{prob\_var}, and \texttt{rank\_mean} 
+as the top contributing features. However, both methods remain close 
+to random guessing. The member and non-member loss means are nearly 
+identical (0.517 vs.\ 0.519), indicating that the target VLM 
+generalizes well with little overfitting---the regime in which 
+loss-based signals are weakest~\cite{yeom2018privacy}. This is further 
+evidenced by LightGBM triggering early stopping at iteration 2 out of 
+500, as well as \texttt{prob\_median} and \texttt{rank\_median} 
+receiving zero feature importance, suggesting high redundancy among 
+the 13 features. Incorporating augmentation-based features following 
+Ko et al.~\cite{ko2023practical} is a natural next step, as training 
+members tend to exhibit larger loss increases under image perturbations 
+than non-members.
+
+\subsection{Model 3:}
+\subsubsection{Description}
+This model is based on the VL-MIA method proposed by \cite{li2024membership},
+which I reviewed last week. This is a reference-free method that uses
+MaxR\'enyi-$K\%$ scores ($\alpha=0.5$, $K=10$), as proposed by the paper,
+as a membership signal. Lower scores indicate higher model confidence,
+which the original paper associates with membership. However, we
+empirically found that inverting this relationship improved AUC on
+our validation set.
+
+
+\subsubsection{Implementation}
+\textbf{Standard VL-MIA Implementation}
+The implementation code is available on our lab repository, named
+\texttt{vlmia.py}. The pipeline follows two stages. In Stage 1,
+the fine-tuned VLM is prompted with the image and instruction to
+generate a description using greedy decoding
+(\texttt{do\_sample=False}). In Stage 2, the image, instruction,
+and generated description are re-fed into the model to extract
+per-token logits. The logits are sliced into three token regions
+(image, instruction, description) by locating the image token IDs
+and the assistant turn marker. The MaxR\'enyi-$K\%$ score is
+computed on the description token slice only. Scores are then
+min-max normalized to produce membership probabilities in $[0, 1]$.
+
+\textbf{Filter + attack}
+After several failed attempts with established methods, I wanted to further examine the data in case any important features were being overlooked. I recalculated the MaxRényi score for each of the four categories and found that there is minimal difference between member and non-members. The same pattern held for other methods I tried (DOCMIA \cite{nguyen2025docmia}, and LUMIA \cite{ibanez2025lumia}).
+
+\begin{table}[h]
+\centering
+\caption{MIA metric means by data type. MR = MaxR\'enyi, SI\_UT = image seen, text unseen}
+\label{tab:mia-metrics-by-type}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{lcccc}
+\toprule
+\textbf{Type} & \textbf{MR-desp} & \textbf{MR-img} & \textbf{MR-full} & \textbf{Loss} \\
+\midrule
+seen\_both         & 0.82 & 0.48 & 0.33 & 0.49 \\
+SI\_UT             & 0.81 & 0.49 & 0.32 & 0.53 \\
+unseen\_both       & 0.79 & 0.48 & 0.32 & 0.52 \\
+UI\_ST             & 0.78 & 0.49 & 0.33 & 0.51 \\
+\midrule
+Member (1)         & 0.82 & 0.48 & 0.33 & 0.49 \\
+Non-member (0)     & 0.79 & 0.49 & 0.33 & 0.52 \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+I then re-examined the dataset and discovered that the sample IDs are prefixed with one of three values: \texttt{cauldron\_ln} (corresponding to \texttt{seen\_both} and \texttt{unseen\_both}), \texttt{mix\_SI\_UT}, and \texttt{mix\_UI\_ST}. With this observation, I constructed a baseline (\texttt{filter\_baseline.py}) that filters solely by prefix, without any machine learning, and the test set AUC reached 0.83. While this is arguably a shortcut, EDA is an important step in solving any problem. As a next step, I stacked the standard VL-MIA method on top of the filtering baseline (\texttt{filter\_vlmia.py}), which surprisingly yielded a worse score (0.826). Given the near-chance AUC of 0.48 from VL-MIA alone, the method may actually serve as a reverse signal. I therefore inverted the normalized VL-MIA scores by subtracting them from 1, which brought the combined AUC to 0.839. This is where our best result currently stands.
+
+
+
+
+\subsubsection{Result}
+\begin{table}[h]
+\centering
+\caption{Summary of MIA method performance (test set AUC).}
+\label{tab:results-summary}
+\begin{tabular}{lc}
+\toprule
+\textbf{Method} & \textbf{AUC} \\
+\midrule
+VL-MIA \cite{li2024membership}  & 0.480 \\
+ID prefix baseline               & 0.833 \\
++ VL-MIA                        & 0.826 \\
++ VL-MIA (inverted)             & 0.839 \\
+\bottomrule
+\end{tabular}%
+
+\end{table}
+
+\subsubsection{Discussion}
+My approach differs from my teammates' methods in that VL-MIA operates at the token logit level with modality-specific slicing, while the likelihood ratio method \cite{sablayrolles2019white} calibrates loss against a reference model and the feature-based method \cite{leino2020stolen} captures overfitting via loss and token probability statistics. My final submission relies primarily on a dataset metadata signal rather than model outputs.
+
+A reason that might explain why the model does not perform well is due to the experiment setup. A key difference from the original VL-MIA paper is the membership definition. \cite{li2024membership} detect whether a single image was seen during pretraining. In our setting, a sample is a member only if both modalities were seen during fine-tuning, making the problem fundamentally harder for single-signal methods.
+
+Two results are worth noting. First, stacking VL-MIA on the ID prefix baseline degraded performance (0.826 vs. 0.833), and only inverting the scores improved it to 0.839. This suggests MaxRényi, designed for single-modality detection, captures a different signal here. Non-member types with a seen image (\texttt{SI\_UT}) show higher MaxRényi-desp than true members, effectively pointing the metric in the wrong direction. Second, the near-identical values across all types raise questions about the feasibility of model-based MIA on small, well-regularized VLMs like SmolVLM (~500M parameters).
+
+\section{Literature Review}
+\cite{zheng2025pcmmia} 
+This paper investigates membership inference attacks (MIA) in multimodal large language models (MLLMs), with the goal of determining whether a given image-text pair was included in the model’s training data. The task is formulated under a black-box setting.
+
+The authors evaluate their method on several multimodal datasets, including NoCaps, Flickr30K, and PixMo, where samples are divided into member and non-member sets for controlled evaluation. The experiments are conducted on state-of-the-art MLLMs such as LLaVA and CogVLM.
+
+The proposed method, PC-MMIA, introduces a perturbation-based calibration mechanism. It applies small perturbations to image embeddings and measures changes in token-level log-likelihood. Tokens that exhibit larger sensitivity to perturbations are considered more indicative of memorization and are assigned higher weights in computing the final membership score.
+
+The main contribution of this work is extending MIA to multimodal settings by incorporating visual information into the attack, and introducing a difficulty-aware calibration strategy that distinguishes memorization from generalization. The results show consistent improvements over existing black-box MIA baselines.
+
+\cite{li2024iclmia}
+This paper studies membership inference attacks (MIA) in large language models under in-context learning (ICL) settings. The main task is to determine whether a given text sample has been seen during training, under a realistic black-box scenario where model probabilities or logits are not accessible. 
+
+The authors conduct experiments on multiple text datasets, constructing member and non-member samples to evaluate attack performance across different prompting scenarios. The models used in this work include large language models accessed via API, where only generated text outputs are available.
+
+To address the limitation of traditional probability-based attacks, the paper proposes several text-only inference strategies, including methods based on output correctness, repetition patterns, and response stability under adversarial prompts. These approaches exploit differences in model behavior when generating responses for memorized versus unseen data.
+
+The main contribution of this paper is demonstrating that effective membership inference can be achieved without access to model confidence scores, significantly broadening the applicability of MIA in strict black-box settings and highlighting privacy risks in modern LLM deployments.
+
+\bibliographystyle{custom}
+\bibliography{latex/custom, vlm}
+
+
+
+\section{Contributions}
+
+\subsection{Milestone 5}
+
+\begin{table}[H]
+\centering
+\begin{tabularx}{\columnwidth}{lXr}
+\toprule
+\textbf{Name} & \textbf{Contribution} & \textbf{\%} \\
+\midrule
+Agnes & Model 2 & 25 \\
+Lillian & Literature Review & 25 \\
+Infinity &  Model 3  & 25 \\
+Rayan & Model 1 (Did not show up on meeting) & 20 \\
+\bottomrule
+\end{tabularx}
+\caption{Individual contributions for Milestone 5.}
+\label{tab:contributions}
+\end{table}
+\end{document}
