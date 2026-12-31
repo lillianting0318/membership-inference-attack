@@ -7,7 +7,7 @@ Original file is located at
     https://colab.research.google.com/drive/1QV5sHEAiyuHqFL_2rloWzlxN-0wfiV8z
 """
 
-!pip install num2words -q
+#!pip install num2words -q
 
 """
 COLX 531 - Combined MIA Prediction
